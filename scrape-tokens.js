@@ -30,6 +30,32 @@ function pageUrl(roadway, start) {
          `&order%5Bi%5D=1&order%5Bdir%5D=asc`;
 }
 
+// Runs INSIDE the page (must be self-contained — Puppeteer serializes it). Finds the
+// row's "Show Video" control and either clicks it (mode 'dispatch') or returns its
+// on-screen position so a real mouse click can be made (mode 'locate').
+// The control is picked as the INNERMOST element whose text is "Show Video": parents
+// come before children in document order, so taking the first match (what this used
+// to do) clicks a wrapping <td>/<div> whenever the markup puts the same text on both,
+// and the click never reaches the button's handler.
+function showVideoInPage(rowIndex, mode) {
+  const r = document.querySelectorAll('table tbody tr')[rowIndex];
+  if (!r) return null;
+  r.scrollIntoView({ block: 'center', behavior: 'instant' });
+  const label = (el) => (el.textContent || el.value || '').trim().toLowerCase();
+  const matches = [...r.querySelectorAll('button, a, span, td, div, input')].filter(el => label(el) === 'show video');
+  if (!matches.length) return null;
+  const inner = matches[matches.length - 1];
+  const target = inner.closest('button, a, [role="button"]') || inner;
+  if (mode === 'locate') {
+    const b = target.getBoundingClientRect();
+    return { x: b.left + b.width / 2, y: b.top + b.height / 2, tag: target.tagName };
+  }
+  const fire = (t) => target.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window }));
+  fire('mousedown'); fire('mouseup'); fire('click');
+  fire('mousedown'); fire('mouseup'); fire('click');
+  return { tag: target.tagName, cls: String(target.className || '').slice(0, 60) };
+}
+
 async function run() {
   if (!ROADWAY) { console.error('No ROADWAY set'); process.exit(1); }
   const puppeteer = require('puppeteer');
@@ -55,6 +81,18 @@ async function run() {
     }
   });
 
+  // ---- diagnostics (printed once per job, on the first camera that misses) ----
+  let allReqs = [];            // every non-static request after the current click
+  let consoleErrs = [];        // page JS errors
+  let diagPrinted = false;
+  const STATIC_RE = /\.(png|jpe?g|gif|svg|ico|css|woff2?|ttf|map)(\?|$)/i;
+  page.on('request', (req) => {
+    const u = req.url();
+    if (!STATIC_RE.test(u) && allReqs.length < 40) allReqs.push(req.method() + ' ' + u.split('?')[0]);
+  });
+  page.on('pageerror', (e) => { if (consoleErrs.length < 5) consoleErrs.push('pageerror: ' + String(e.message).slice(0, 160)); });
+  page.on('console', (m) => { if (m.type() === 'error' && consoleErrs.length < 5) consoleErrs.push('console: ' + m.text().slice(0, 160)); });
+
   await page.goto(pageUrl(ROADWAY, START), { waitUntil: 'networkidle2', timeout: 120000 });
   await sleep(3000);
   await page.keyboard.press('Escape');
@@ -63,24 +101,26 @@ async function run() {
   const byChan = {};
   let captured = 0;
 
-  async function attempt(i, windowMs) {
+  async function attempt(i, windowMs, real = false) {
     await page.keyboard.press('Escape'); await sleep(250);
-    activity = false; m3u8Urls = []; clickToken = null;
+    activity = false; m3u8Urls = []; clickToken = null; allReqs = [];
     let chan = null, token = null, host = null;
 
-    const clicked = await page.evaluate((rowIndex) => {
-      const r = document.querySelectorAll('table tbody tr')[rowIndex];
-      if (!r) return false;
-      r.scrollIntoView({ block: 'center', behavior: 'instant' });
-      const els = [...r.querySelectorAll('button, a, span, td')];
-      const btn = els.find(el => (el.textContent || '').trim().toLowerCase() === 'show video');
-      if (!btn) return false;
-      const fire = (t) => btn.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window }));
-      fire('mousedown'); fire('mouseup'); fire('click');
-      fire('mousedown'); fire('mouseup'); fire('click');
-      return true;
-    }, i);
-    if (!clicked) return 'nobutton';
+    let clickedInfo = null;
+    if (real) {
+      // Trusted mouse click at the control's position — works even if the site ignores
+      // synthetic (dispatched) events. Two quick clicks, since a single one sometimes
+      // doesn't "take" (you see this by hand too).
+      const pos = await page.evaluate(showVideoInPage, i, 'locate');
+      if (!pos) return 'nobutton';
+      clickedInfo = pos;
+      await page.mouse.click(pos.x, pos.y);
+      await sleep(120);
+      await page.mouse.click(pos.x, pos.y);
+    } else {
+      clickedInfo = await page.evaluate(showVideoInPage, i, 'dispatch');
+      if (!clickedInfo) return 'nobutton';
+    }
 
     const startT = Date.now();
     while (Date.now() - startT < windowMs) {
@@ -98,6 +138,21 @@ async function run() {
     }
     let ok = false;
     if (chan && token) { if (!byChan[chan]) captured++; byChan[chan] = { token, host }; ok = true; }
+    else if (process.env.DEBUG_MISS) {
+      console.log(`  [miss] ${real ? 'real' : 'dispatch'} click: activity=${activity} clickToken=${clickToken ? 'yes' : 'no'} m3u8Seen=${m3u8Urls.length} reqs=${allReqs.length}`);
+      if (!diagPrinted) {
+        diagPrinted = true;
+        const rowHtml = await page.evaluate((idx) => {
+          const r = document.querySelectorAll('table tbody tr')[idx];
+          return r ? r.outerHTML.replace(/\s+/g, ' ').replace(/(src|href)="[^"]{50,}"/g, '$1="..."').slice(0, 1200) : '(row gone)';
+        }, i);
+        console.log(`  [diag] url=${page.url()} title=${await page.title()}`);
+        console.log(`  [diag] clicked: ${JSON.stringify(clickedInfo)}`);
+        console.log(`  [diag] row: ${rowHtml}`);
+        console.log(`  [diag] requests after click: ${allReqs.slice(0, 15).join(' | ') || '(none)'}`);
+        console.log(`  [diag] page errors: ${consoleErrs.join(' | ') || '(none)'}`);
+      }
+    }
 
     await page.evaluate(() => {
       const els = [...document.querySelectorAll('button, a, span, .close, [data-dismiss="modal"]')];
@@ -117,7 +172,7 @@ async function run() {
   for (let pass = 1; pass < MAX_ATTEMPTS && misses.length; pass++) {
     console.log(`retry pass ${pass}: ${misses.length} remaining`);
     const still = [];
-    for (const i of misses) { if (await attempt(i, RETRY_WAIT_MS) !== 'ok') still.push(i); }
+    for (const i of misses) { if (await attempt(i, RETRY_WAIT_MS, pass % 2 === 1) !== 'ok') still.push(i); }
     misses.length = 0; misses.push(...still);
   }
   if (misses.length) console.log(`gave up on ${misses.length} rows after ${MAX_ATTEMPTS} attempts`);
