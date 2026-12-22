@@ -101,6 +101,7 @@ function pickWithHysteresis(scoredAsc, prevIds) {
 // innerHTML into the other slot, which would destroy and recreate the
 // video element and silently orphan the still-running hls instance.
 const hlsByEl = new Map();
+const STREAM_STAGGER_MS = 300; // delay between the two slots' stream starts (set 0 to start both at once)
 let slotOrder = [slotEls[0], slotEls[1]]; // current top-to-bottom DOM order
 
 function destroySlotEl(el) {
@@ -227,7 +228,11 @@ function attachStream(el, cam) {
     const tokMatch = streamUrl.match(/[?&](token=[^&]+)/);
     const tokenParam = tokMatch ? tokMatch[1] : null;
 
-    if (typeof Hls !== 'undefined' && Hls.isSupported()) {
+    // Native HLS first: a plain <video src> load sends no Origin header, which these
+    // stream servers require (hls.js uses CORS requests that carry the page's Origin
+    // and get a 401). hls.js remains the fallback for browsers with no native HLS,
+    // e.g. Firefox -- those will still be rejected.
+    if (!video.canPlayType('application/vnd.apple.mpegurl') && typeof Hls !== 'undefined' && Hls.isSupported()) {
       const hls = new Hls({
         maxBufferLength: 6,
         lowLatencyMode: true,
@@ -288,7 +293,18 @@ function attachStream(el, cam) {
   video.addEventListener('waiting', () => setLoadingState(el, true));
   video.addEventListener('playing', () => { setLoadingState(el, false); hideRetryUI(el); });
 
-  startLoad();
+  // Stagger the start by slot position so both streams don't hit the server at
+  // the same instant. The slot may be re-pointed at another camera (or its
+  // <video> rebuilt) during the delay, so check before starting.
+  const staggerMs = Math.max(0, slotOrder.indexOf(el)) * STREAM_STAGGER_MS;
+  if (staggerMs === 0) {
+    startLoad();
+  } else {
+    const myCamId = String(cam.id);
+    setTimeout(() => {
+      if (el.dataset.camId === myCamId && video.isConnected) startLoad();
+    }, staggerMs);
+  }
 
   // Manual retry button click (delegated once per element via a data flag).
   if (!el._retryHandlerBound) {
