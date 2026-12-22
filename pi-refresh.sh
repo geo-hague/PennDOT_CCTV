@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# pi-refresh.sh — PA Traffic: scrape 511PA stream tokens for I-95 on this Raspberry Pi,
+# pi-refresh.sh — PA Traffic: scrape 511PA stream tokens for I-95 and I-295 on this Raspberry Pi,
 # merge them into docs/tokens.json, then push. Keep this file in the repo root
 # (next to scrape-tokens.js and gen-chunks.js). Run by hand or from a Home Assistant button.
 #
-# Usage:  ./pi-refresh.sh            I-95 only (default)
-#         ROAD=I-76 ./pi-refresh.sh  a different road, e.g. for testing
+# Usage:  ./pi-refresh.sh                    I-95 and I-295 (default)
+#         ROADS=I-295 ./pi-refresh.sh        just one road, e.g. for testing
+#         ROADS=I-95,I-295,I-76 ./pi-refresh.sh   any list, separated by commas
 # Other roads keep whatever tokens they already have in docs/tokens.json.
 # Tune with env vars:  PAGE_PAUSE=30 (seconds between pages)  SHARD_TIMEOUT=2400
 set -u
@@ -12,7 +13,7 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO_DIR" || exit 1
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 
-ROAD="${ROAD:-I-95}"
+ROADS="${ROADS:-I-95,I-295}"
 PAGE_PAUSE="${PAGE_PAUSE:-30}"
 SHARD_TIMEOUT="${SHARD_TIMEOUT:-2400}"
 
@@ -35,15 +36,21 @@ CHROME="$(command -v chromium || command -v chromium-browser || true)"
 export PUPPETEER_EXECUTABLE_PATH="$CHROME" PUPPETEER_SKIP_DOWNLOAD=true
 [ -d node_modules/puppeteer ] || npm install puppeteer --no-audit --no-fund || { log "npm install failed"; exit 1; }
 
-# gen-chunks.js asks 511PA how many I-95 cameras there are and prints one entry per
-# 50-camera page; keep only the road we want.
+# gen-chunks.js asks 511PA how many cameras each road has and prints one entry per
+# 50-camera page; keep only the roads we want, in the order listed.
 CHUNKS="$(node gen-chunks.js 2>/dev/null)" || { log "gen-chunks failed (could not get the camera list)"; exit 1; }
-SHARDS="$(printf '%s' "$CHUNKS" | ROAD="$ROAD" node -e '
+SHARDS="$(printf '%s' "$CHUNKS" | ROADS="$ROADS" node -e '
   let s=""; process.stdin.on("data",d=>s+=d).on("end",()=>{
-    for (const c of JSON.parse(s||"[]")) if (c.roadway===process.env.ROAD) console.log(c.roadway+"\t"+c.start);
+    const chunks = JSON.parse(s||"[]");
+    for (const road of process.env.ROADS.split(",").map(x=>x.trim()).filter(Boolean)) {
+      const mine = chunks.filter(c => c.roadway === road);
+      if (!mine.length) console.error("WARNING: no cameras found for " + road);
+      for (const c of mine) console.log(c.roadway + "\t" + c.start);
+    }
   });')"
-[ -n "$SHARDS" ] || { log "no pages found for road '$ROAD'"; exit 1; }
-log "road=$ROAD, pages to scrape: $(printf '%s\n' "$SHARDS" | wc -l)"
+[ -n "$SHARDS" ] || { log "no pages found for roads '$ROADS'"; exit 1; }
+for r in ${ROADS//,/ }; do printf '%s\n' "$SHARDS" | grep -q "^$r	" || log "WARNING: no pages found for $r (is it spelled the way 511PA does, e.g. I-295?)"; done
+log "roads=$ROADS, pages to scrape: $(printf '%s\n' "$SHARDS" | wc -l)"
 
 rm -rf parts && mkdir -p parts
 n=0; ok=0; fail=0
@@ -68,7 +75,7 @@ PARTS_DIR=parts node combine-tokens.js \
 
 git add docs/tokens.json
 if git diff --staged --quiet; then log "no token changes"; exit 0; fi
-git commit -q -m "Automated Token Update ($ROAD) [skip ci]" || { log "git commit failed"; exit 1; }
+git commit -q -m "Automated Token Update ($ROADS) [skip ci]" || { log "git commit failed"; exit 1; }
 if git pull --rebase --autostash --quiet origin "$BRANCH" && git push --quiet origin "$BRANCH"; then
   log "pushed fresh tokens"
 else
